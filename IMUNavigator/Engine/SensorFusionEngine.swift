@@ -321,17 +321,53 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
         return output
     }
 
+    /// 开始记录时（车位处）的设备朝向，本地坐标系（度），用于回溯到达终点时的朝向指引。
+    @Published private(set) var originHeading: Double? = nil
+    private var originHeadingSamples = 0
+    private var originHeadingSin = 0.0
+    private var originHeadingCos = 0.0
+    private func captureOriginHeading(_ heading: Double) {
+        guard originHeadingSamples < 12, heading.isFinite else { return }
+        let rad = heading * .pi / 180
+        originHeadingSin += sin(rad)
+        originHeadingCos += cos(rad)
+        originHeadingSamples += 1
+        if originHeadingSamples == 12 {
+            originHeading = NavigationReadout.normalized(atan2(originHeadingSin,originHeadingCos)*180 / .pi)
+        }
+    }
+
     func toggleBacktrack() {
         guard localization.returning || (!transit && (!isRecording || !nav.isRiding)) else { return }
         if !isRecording {
             startReturnFromCheckpoint()
         } else if !returnRequested && !localization.searching {
             localization.backtrack(recordedTrace)
+            localization.destinationHeadingFromOrigin(originHeading)
             manualReturn = false
             localization.advance(nav.position)
             updateLiveActivity()
             Diagnostics.shared.event(localization.returning ? "return.begin" : "return.end")
         }
+    }
+
+    /// 导航回轨迹上选定的记录点：沿已记录轨迹反向引导回该点，
+    /// 并在接近终点时给出该记录点处的设备朝向指引。
+    func navigateToRecordPoint(_ point: TrackingPoint) {
+        guard isRecording, !transit, !nav.isRiding, !localization.searching, !returnRequested else { return }
+        let full = recordedTrace
+        guard full.count >= 2 else { return }
+        let target = Vector(point.x, point.y, point.z)
+        guard let index = full.indices.min(by: { length(full[$0] - target) < length(full[$1] - target) }),
+              index < full.count - 1 else { return }
+        // RouteRecovery 从尾部逐点回退，因此截取「目标点 → 当前位置」的轨迹后缀。
+        let suffix = Array(full[index...])
+        localization.navigate(to: suffix, heading: point.heading,
+                              label: index == 0 ? "起点" : LF("记录点 #%d",point.id))
+        manualReturn = false
+        localization.advance(nav.position)
+        updateLiveActivity()
+        Diagnostics.shared.event("return.point")
     }
 
     func saveCheckpoint() { saveLocation(finish:false) }
@@ -707,6 +743,10 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
         windowAR = []
         windowBlind = []
         archiveError = nil
+        originHeading = nil
+        originHeadingSin = 0
+        originHeadingCos = 0
+        originHeadingSamples = 0
         let meta = SessionMetadata(startTime:Date(),recordingMode:s.recordingMode.rawValue,timeInterval:s.recordIntervalTime,spaceInterval:s.recordIntervalSpace,initialLatitude:nil,initialLongitude:nil,initialBarometerAlt:nil)
         writer = SessionWriter(meta,format:s.storageFormat,id:epoch)
         writer?.onError = { [weak self] message in
@@ -1567,6 +1607,7 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
             rotationRate: settings.recordAcceleration ? gyroDevice : nil,
             bleDevices: time-lastSave > 1 || Int(time) != Int(lastSave.isFinite ? lastSave : 0) ? bleScanner?.currentDevices : nil
         )
+        captureOriginHeading(course)
         if save {
             recoveredDistance = 0
             gap = 0
@@ -1620,7 +1661,7 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
             if chartPoints.count>180 { chartPoints.removeFirst(16) }
         }
         let previous = renderPoints.last.map { Vector($0.x,$0.y,$0.z) }
-        if point.gapSeconds != nil || (previous.map({ length(globalPosition-$0) >= 0.045 }) ?? true) {
+        if point.gapSeconds != nil || (previous.map({ length(globalPosition-$0) >= 0.03 }) ?? true) {
             renderPoints.append(point)
             if renderPoints.count >= 1536 {
                 renderPoints = RouteRecovery.reduce(renderPoints,limit:1024) { Vector($0.x,$0.y,$0.z) }

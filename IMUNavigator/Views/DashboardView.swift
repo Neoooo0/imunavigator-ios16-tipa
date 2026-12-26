@@ -6,8 +6,9 @@ struct DashboardView: View {
     var isVisible = true
 
     var body: some View {
-        NavigationWorkspace(engine:engine,visible:isVisible,recording:engine.isRecording,
-                            camera:engine.cameraActive,canMap:engine.presentation.hasMap,
+        NavigationWorkspace(engine:engine,presentation:engine.presentation,visible:isVisible,
+                            recording:engine.isRecording,camera:engine.cameraActive,
+                            canMap:engine.presentation.hasMap,
                             vehicle:engine.transit || engine.presentation.riding,hasPath:engine.presentation.hasPath)
             .equatable()
     }
@@ -27,6 +28,7 @@ private enum Display: Int, Hashable {
 
 private struct NavigationWorkspace: View, Equatable {
     let engine: SensorFusionEngine
+    @ObservedObject var presentation: NavigationPresentation
     let visible: Bool
     let recording: Bool
     let camera: Bool
@@ -43,6 +45,7 @@ private struct NavigationWorkspace: View, Equatable {
     @State private var calibrate = false
     @State private var expandDepth = false
     @State private var sensorAlert = false
+    @State private var selectedPoint: TrackingPoint? = nil
     @AppStorage("coreNavMode") private var mode: CoreNavMode = .fusion
     @AppStorage("recordGNSS") private var gps = true
     @AppStorage("showDepthInset") private var showDepth = true
@@ -60,7 +63,9 @@ private struct NavigationWorkspace: View, Equatable {
 
     static func == (a: Self,b: Self) -> Bool {
         a.engine === b.engine && a.visible == b.visible && a.recording == b.recording &&
-        a.camera == b.camera && a.canMap == b.canMap && a.vehicle == b.vehicle && a.hasPath == b.hasPath
+        a.camera == b.camera && a.canMap == b.canMap && a.vehicle == b.vehicle && a.hasPath == b.hasPath &&
+        a.presentation.stage == b.presentation.stage && a.presentation.readings == b.presentation.readings &&
+        a.presentation.signal == b.presentation.signal
     }
 
     var body: some View {
@@ -130,6 +135,25 @@ private struct NavigationWorkspace: View, Equatable {
         .alert("无法开始记录",isPresented:$sensorAlert) {
             Button("知道了",role:.cancel) {}
         } message: { Text("请检查运动权限。") }
+        .confirmationDialog("导航至此记录点？",isPresented:Binding(get:{ selectedPoint != nil },
+                                                            set:{ if !$0 { selectedPoint = nil } }),
+                            titleVisibility:.visible) {
+            if let point = selectedPoint {
+                Button("沿原路导航至此点",systemImage:"location.fill") {
+                    engine.navigateToRecordPoint(point)
+                    selectedPoint = nil
+                }
+                Button("改为导航回起点",systemImage:"flag.fill") {
+                    engine.toggleBacktrack()
+                    selectedPoint = nil
+                }
+            }
+            Button("取消",role:.cancel) { selectedPoint = nil }
+        } message: {
+            if let point = selectedPoint {
+                Text(LF("距起点 %.1f m · 记录点 #%d",point.distanceFromStart,point.id))
+            }
+        }
     }
 
     private var header: some View {
@@ -156,7 +180,8 @@ private struct NavigationWorkspace: View, Equatable {
 
     private var stage: some View {
         NavigationStage(engine:engine,display:display,hasPath:hasPath,camera:camera,showDepth:showDepth,
-                        previewDepth:previewDepth,expandDepth:$expandDepth)
+                        previewDepth:previewDepth,expandDepth:$expandDepth,
+                        onPointSelected:recording && !vehicle ? { selectedPoint = $0 } : nil)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .clipShape(RoundedRectangle(cornerRadius:26))
     }
@@ -342,6 +367,7 @@ private struct NavigationStage: View {
     let showDepth: Bool
     let previewDepth: Bool
     @Binding var expandDepth: Bool
+    var onPointSelected: ((TrackingPoint) -> Void)? = nil
     @AppStorage("sceneHUD") private var hud = false
     private var movingVehicle: Bool { engine.transit || engine.motionStateStr == "Transit" }
     private var depth: Bool { previewDepth || (camera && engine.hasSceneDepth && showDepth && !movingVehicle) }
@@ -390,7 +416,8 @@ private struct NavigationStage: View {
                     } else {
                         if display == .plane {
                             TrajectoryCanvas(points:engine.renderPoints,bounds:engine.renderBounds,
-                                             previous:engine.priorTrace,heading:engine.currentPoint?.heading,
+                                             onPointSelected:onPointSelected,previous:engine.priorTrace,
+                                             heading:engine.currentPoint?.heading,
                                              northAngle:engine.geoReference?.sessionYaw ?? 0,destination:goal)
                         } else {
                             OrbitPanel(path:engine.trace,hud:statistics,destination:goal,memory:memory)
@@ -553,22 +580,40 @@ private struct RouteGuidance: View {
         } else if let target = map.target,let p = engine.currentPoint {
             let d = target-Vector(p.x,p.y,p.z)
             let leg = NavigationReadout.Leg(delta:d,localHeading:p.heading)
-            HStack(spacing:10) {
-                if let turn = leg?.turn {
-                    Image(systemName:"location.north.fill").rotationEffect(.degrees(turn))
-                } else { Image(systemName:"arrow.up.and.down") }
-                VStack(alignment:.leading,spacing:3) {
-                    Text(leg?.instruction ?? L("回溯"))
-                    Text((engine.manualReturn ? "≈" : "")+LF("剩余 %.1f m",map.distanceLeft)).font(.caption).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("navigation.remaining")
+            let nearArrival = map.distanceLeft < 3.0
+            let heading = nearArrival ? (map.destinationHeading ?? engine.originHeading) : nil
+            let alignOffset = heading.map { NavigationReadout.normalized($0-p.heading+180)-180 }
+            let compassHeading = heading.map { NavigationReadout.normalized($0+(engine.geoReference?.sessionYaw ?? 0)*180 / .pi) }
+            VStack(alignment:.leading,spacing:9) {
+                HStack(spacing:10) {
+                    if let turn = leg?.turn {
+                        Image(systemName:"location.north.fill").rotationEffect(.degrees(turn))
+                            .foregroundStyle(Color.rayAccent)
+                    } else { Image(systemName:"arrow.up.and.down") }
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(leg?.instruction ?? L("回溯"))
+                        Text((engine.manualReturn ? "≈" : "")+LF("剩余 %.1f m",map.distanceLeft)).font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("navigation.remaining")
+                    }
+                    Spacer()
+                    Text((engine.heightUncertain ? "≈" : "")+LF("高差 %+.1f m",d.z)).foregroundStyle(Color.rayMuted)
                 }
-                Spacer()
-                Text((engine.heightUncertain ? "≈" : "")+LF("高差 %+.1f m",d.z)).foregroundStyle(Color.rayMuted)
+                if let compassHeading, let offset = alignOffset {
+                    Divider().background(Color.white.opacity(0.12))
+                    HStack(spacing:8) {
+                        Image(systemName:"iphone").rotationEffect(.degrees(offset))
+                            .foregroundStyle(abs(offset)<=18 ? Color.rayAccent : Color.rayWarm)
+                        Text(LF("停车时面向 %d°",Int32(compassHeading.rounded())%360))
+                        Spacer(minLength:4)
+                        Text(abs(offset)<=18 ? L("朝向已对齐") : LF(offset>0 ? "向右转 %d°" : "向左转 %d°",Int32(abs(offset).rounded())))
+                            .foregroundStyle(abs(offset)<=18 ? Color.rayAccent : Color.rayWarm)
+                    }.font(.caption.weight(.medium)).monospacedDigit()
+                }
             }.font(.subheadline.weight(.medium)).monospacedDigit().padding(14)
                 .rayPanel(20)
                 .accessibilityElement(children:.contain)
-        } else if map.message == "已回到起点" && engine.isRecording {
-            Label("已回到起点",systemImage:"flag.fill").foregroundStyle(Color.rayAccent)
+        } else if (map.message == "已回到起点" || map.message.hasPrefix("已到达")) && engine.isRecording {
+            Label(map.message,systemImage:"flag.fill").foregroundStyle(Color.rayAccent)
         } else if engine.cameraActive && (display == .camera || map.busy || map.message != "环视周围环境，建立定位点") {
             VStack(spacing:7) {
                 HStack {

@@ -121,6 +121,8 @@ final class Relocalization: ObservableObject {
     @Published var returning = false
     @Published var target: Vector?
     @Published var busy = false
+    @Published private(set) var destinationHeading: Double? = nil
+    @Published private(set) var destinationLabel: String = "起点"
     private let queue = DispatchQueue(label:"com.raysec.map",qos:.utility)
     private var saved: Checkpoint?
     private var request = UUID()
@@ -144,6 +146,8 @@ final class Relocalization: ObservableObject {
     private func resetTrip() {
         cancel()
         saved = nil
+        destinationHeading = nil
+        destinationLabel = "起点"
         backtrack([])
         message = "环视周围环境，建立定位点"
     }
@@ -460,6 +464,30 @@ final class Relocalization: ObservableObject {
         route.begin(returning ? [] : points)
         target = route.target
         returning = target != nil
+        if returning { destinationHeading = nil; destinationLabel = "起点" }
+    }
+
+    /// 回溯到起点时，把起点处的设备朝向作为终点朝向指引。
+    func destinationHeadingFromOrigin(_ heading: Double?) {
+        guard returning, let heading, heading.isFinite else { return }
+        destinationHeading = NavigationReadout.normalized(heading)
+        destinationLabel = "起点"
+    }
+
+    /// 导航回轨迹上的任意记录点：points 为「从该记录点到当前位置」的轨迹后缀，
+    /// RouteRecovery 从尾部逐点回退，把用户沿原路引导回该记录点；
+    /// heading 为该记录点处的设备朝向（本地坐标，度），用于终点朝向指引。
+    func navigate(to points: [Vector], heading: Double? = nil, label: String = "记录点") {
+        guard points.count >= 2 else {
+            message = "轨迹太短"
+            return
+        }
+        route.begin(points)
+        target = route.target
+        returning = target != nil
+        destinationHeading = returning ? heading : nil
+        destinationLabel = label
+        message = returning ? "导航至"+label : "已到达"+label
     }
 
     func rebase(_ transform: (Vector) -> Vector) {
@@ -476,7 +504,7 @@ final class Relocalization: ObservableObject {
         if target != route.target { target = route.target }
         if route.target == nil {
             returning = false
-            message = "已回到起点"
+            message = destinationLabel == "起点" ? "已回到起点" : "已到达"+destinationLabel
         }
     }
 }

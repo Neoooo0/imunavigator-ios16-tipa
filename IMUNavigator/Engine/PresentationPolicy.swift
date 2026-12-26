@@ -16,11 +16,11 @@ nonisolated struct PresentationPolicy {
     mutating func due(_ time: Double, visible: Bool, recording: Bool, limited: Bool) -> Output {
         guard visible, time.isFinite else { return [] }
         var due: Output = []
-        if recording && time-stage >= (limited ? 0.195 : 0.095) {
+        if recording && time-stage >= (limited ? 0.12 : 0.06) {
             stage = time
             due.insert(.stage)
         }
-        if recording && time-readings >= (limited ? 0.38 : 0.19) {
+        if recording && time-readings >= (limited ? 0.24 : 0.12) {
             readings = time
             due.insert(.readings)
         }
