@@ -1,0 +1,203 @@
+import XCTest
+import Foundation
+import CoreGraphics
+
+final class SliderUITests: XCTestCase {
+    @MainActor
+    private func openInspector(_ app: XCUIApplication) -> XCUIElement {
+        let open = app.buttons.matching(NSPredicate(format:"identifier == %@ OR label == %@", "settings.alignment", "空间对齐")).firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout:20), "Settings did not open")
+        open.tap()
+        let slider = app.sliders.matching(NSPredicate(format:"identifier == %@ OR label == %@", "alignment.yaw", "附加偏航角")).firstMatch
+        XCTAssertTrue(slider.waitForExistence(timeout:10), "Missing yaw slider")
+        if !slider.isHittable { app.swipeUp() }
+        XCTAssertTrue(slider.isHittable)
+        return slider
+    }
+
+    @MainActor
+    private func fraction(_ slider: XCUIElement) throws -> Double {
+        let raw = try XCTUnwrap(slider.value as? String,"Missing accessibility value")
+        let text = raw.replacingOccurrences(of:"−",with:"-")
+            .replacingOccurrences(of:",",with:".")
+            .trimmingCharacters(in:.whitespacesAndNewlines)
+        let number = try XCTUnwrap(Double(text.trimmingCharacters(in:CharacterSet(charactersIn:"°% "))),"Unexpected value \(raw)")
+        let f = text.hasSuffix("%") ? number/100 : (number+180)/360
+        XCTAssertTrue((0...1).contains(f))
+        return f
+    }
+
+    @MainActor
+    private func drag(_ slider: XCUIElement, from: Double, to: Double) throws -> Double {
+        let w = slider.frame.width
+        XCTAssertGreaterThan(w,100)
+        let inset = min(0.15,15/w)
+        func coordinate(_ fraction: Double) -> XCUICoordinate {
+            slider.coordinate(withNormalizedOffset:CGVector(dx:inset+CGFloat(fraction)*(1-2*inset),dy:0.5))
+        }
+        coordinate(from).press(forDuration:0.12,thenDragTo:coordinate(to),
+                               withVelocity:.slow,thenHoldForDuration:0.15)
+        let value = try fraction(slider)
+        XCTAssertEqual(value,to,accuracy:0.10,"Thumb failed to follow the drag")
+        XCTAssertGreaterThan(abs(value-from),0.15,"Slider snapped back")
+        return value
+    }
+
+    @MainActor
+    func testYawUnderEngineUpdates() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier:"com.raysec.IMUNavigator")
+        app.launchArguments = ["--preview-settings","--stress-ui"]
+        app.launch()
+        let slider = openInspector(app)
+        let start = try fraction(slider)
+        let target = start<0.5 ? 0.80 : 0.20
+        let first = try drag(slider,from:start,to:target)
+        let second = try drag(slider,from:first,to:1-target)
+        XCTAssertGreaterThan(abs(first-second),0.40)
+        let done = app.buttons.matching(NSPredicate(format:"identifier == %@ OR label == %@", "alignment.done", "完成")).firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout:5))
+        done.tap()
+        XCTAssertTrue(slider.waitForNonExistence(timeout:5))
+        let reopened = try fraction(openInspector(app))
+        XCTAssertEqual(reopened,second,accuracy:0.001,"Dismissal lost the selected value")
+        app.terminate()
+        app.launchArguments = ["--preview-settings"]
+        app.launch()
+        let persisted = try fraction(openInspector(app))
+        XCTAssertEqual(persisted,second,accuracy:0.001,"App relaunch lost the selected value")
+        let screenshot = XCTAttachment(screenshot:app.screenshot())
+        screenshot.name = "Yaw after two drags and relaunch"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        print("PASS slider",start,first,second,reopened,persisted)
+    }
+
+    @MainActor
+    func testHistoryAlignment() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier:"com.raysec.IMUNavigator")
+        app.launchArguments = ["--preview-archive","--preview-route","-AppleLanguages","(en)","-AppleLocale","en_US"]
+        app.launch()
+        defer { app.terminate() }
+        let action = app.buttons.matching(NSPredicate(format:"identifier == %@ OR label == %@",
+                                                        "history.retrace","Align Manually & Retrace")).firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout:20),app.debugDescription)
+        action.tap()
+        let dialog = app.alerts.firstMatch
+        XCTAssertTrue(dialog.waitForExistence(timeout:10),app.debugDescription)
+        XCTAssertTrue(dialog.buttons["Aligned, Start"].exists,dialog.debugDescription)
+        dialog.buttons["Cancel"].tap()
+        XCTAssertTrue(dialog.waitForNonExistence(timeout:8))
+        XCTAssertTrue(action.exists)
+        print("PASS history retrace requires explicit alignment without a matching map")
+        app.terminate()
+        app.launchArguments += ["--linked-history"]
+        app.launch()
+        let auto = app.buttons.matching(NSPredicate(format:"label CONTAINS %@","Locate & Retrace")).firstMatch
+        XCTAssertTrue(auto.waitForExistence(timeout:15),app.debugDescription)
+        auto.tap()
+        XCTAssertTrue(dialog.waitForExistence(timeout:10))
+        XCTAssertFalse(dialog.buttons["Aligned, Start"].exists)
+        print("PASS linked history selects automatic SLAM and fails closed without AR hardware")
+    }
+
+    @MainActor
+    func testMemoryAndStatistics() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier:"com.raysec.IMUNavigator")
+        let lang = ["-AppleLanguages","(en)","-AppleLocale","en_US"]
+        app.launchArguments = ["--preview-memory"]+lang
+        app.launch()
+        defer { app.terminate() }
+        let scan = app.sliders["settings.slamMemory"]
+        let cloud = app.sliders["settings.cloudMemory"]
+        XCTAssertTrue(scan.waitForExistence(timeout:18),app.debugDescription)
+        XCTAssertTrue(cloud.waitForExistence(timeout:5),app.debugDescription)
+        let before = try XCTUnwrap(cloud.value as? String)
+        scan.adjust(toNormalizedSliderPosition:0.55)
+        let a = try XCTUnwrap(scan.value as? String)
+        XCTAssertNotEqual(a,before)
+        XCTAssertEqual(cloud.value as? String,before)
+        cloud.adjust(toNormalizedSliderPosition:0.85)
+        let b = try XCTUnwrap(cloud.value as? String)
+        XCTAssertNotEqual(a,b)
+        XCTAssertNotEqual(b,before)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(scan.waitForExistence(timeout:15))
+        XCTAssertEqual(scan.value as? String,a)
+        XCTAssertEqual(cloud.value as? String,b)
+        print("PASS independent memory slider persistence",a,b)
+        app.terminate()
+        app.launchArguments = ["--preview-route","--preview-hud"]+lang
+        app.launch()
+        let bar = app.buttons["orbit.statistics"]
+        XCTAssertTrue(bar.waitForExistence(timeout:15),app.debugDescription)
+        XCTAssertTrue(bar.isHittable)
+        XCTAssertTrue(app.frame.contains(bar.frame))
+        XCTAssertGreaterThanOrEqual(bar.frame.height,34)
+        bar.tap()
+        XCTAssertTrue(app.staticTexts["Render Rate"].waitForExistence(timeout:8),app.debugDescription)
+        print("PASS orbit statistics visible and expandable while retracing")
+    }
+
+    @MainActor
+    func testModeSwitchPreservesRetrace() {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier:"com.raysec.IMUNavigator")
+        app.launchArguments = ["--preview-return","--preview-route","--test-controls","-AppleLanguages","(en)","-AppleLocale","en_US"]
+        app.launch()
+        defer { app.terminate() }
+
+        func button(_ id: String, _ label: String) -> XCUIElement {
+            let query = NSPredicate(format:"identifier == %@ OR label == %@",id,label)
+            let target = app.buttons.matching(query).firstMatch
+            XCTAssertTrue(target.waitForExistence(timeout:12),"Missing \(id)\n\(app.debugDescription)")
+            return target
+        }
+
+        func checked(_ id: String, _ label: String, selected: Bool) {
+            let state = id+(selected ? ".selected" : ".option")
+            let match = button(state,label)
+            XCTAssertTrue(match.identifier == state || match.isSelected == selected,
+                          "Expected \(state)\n\(app.debugDescription)")
+        }
+
+        let remaining = app.staticTexts.matching(NSPredicate(format:"identifier == %@ OR label ENDSWITH %@ OR label BEGINSWITH %@","navigation.remaining"," m left","剩余 ")).firstMatch
+        let controls = app.buttons.matching(NSPredicate(format:"identifier == %@ OR label == %@","navigation.controls","Navigation Settings")).firstMatch
+        if !controls.waitForExistence(timeout:6) {
+            app.activate()
+            app.tabBars.buttons.element(boundBy:1).tap()
+            app.tabBars.buttons.element(boundBy:0).tap()
+        }
+        let leg = remaining.waitForExistence(timeout:3) ? remaining.label : nil
+        if controls.waitForExistence(timeout:3) {
+            controls.tap()
+        } else {
+            app.coordinate(withNormalizedOffset:CGVector(dx:0.18,dy:0.104)).tap()
+        }
+        let background = app.descendants(matching:.any).matching(
+            NSPredicate(format:"identifier == %@ OR label == %@","navigation.background","Background Recording")).firstMatch
+        XCTAssertTrue(background.waitForExistence(timeout:10),"Missing background recording control\n\(app.debugDescription)")
+        button("navigation.inertial.option","No Camera").tap()
+        checked("navigation.inertial","No Camera",selected:true)
+        checked("navigation.fusion","Visual Fusion",selected:false)
+        button("navigation.fusion.option","Visual Fusion").tap()
+        checked("navigation.fusion","Visual Fusion",selected:true)
+        checked("navigation.inertial","No Camera",selected:false)
+        let done = button("navigation.done","Done")
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout:8),"Controls remained open")
+        if let leg {
+            XCTAssertTrue(remaining.waitForExistence(timeout:10))
+            XCTAssertEqual(remaining.label,leg,"Return leg changed during source switch")
+        }
+
+        let screenshot = XCTAttachment(screenshot:app.screenshot())
+        screenshot.name = "Retracing after switching to inertial and back to fusion"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        print("PASS navigation mode buttons · inertial → fusion")
+    }
+}

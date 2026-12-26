@@ -1,0 +1,220 @@
+import CoreML
+import Foundation
+import simd
+
+nonisolated struct MLBufferData: Sendable {
+    let timestamp: TimeInterval
+    let acc: simd_double3
+    let gyro: simd_double3
+
+    var valid: Bool {
+        timestamp.isFinite && length(acc)<1_000 && length(gyro)<1_000
+    }
+
+    static func resample(_ samples: [MLBufferData], end: Double, count: Int, into values: inout [Float]) -> Bool {
+        guard let first = samples.first, let last = samples.last,
+              count > 0, values.count >= 6*count, end.isFinite,
+              abs(last.timestamp-end)<0.0001, end-first.timestamp >= 1-1/Double(count)-1e-6,
+              samples.count>=32, samples.allSatisfy({ $0.valid }) else { return false }
+        for i in 1..<samples.count {
+            let dt = samples[i].timestamp-samples[i-1].timestamp
+            guard dt>0, dt<=0.08 else { return false }
+        }
+        var cursor = 0
+        for i in 0..<count {
+            let t = end-Double(count-1-i)/Double(count)
+            while cursor+1<samples.count && samples[cursor].timestamp<t { cursor += 1 }
+            let left = samples[max(0,cursor-1)]
+            let right = samples[cursor]
+            let w = min(1,max(0,(t-left.timestamp)/max(1e-9,right.timestamp-left.timestamp)))
+            let rate = left.gyro+(right.gyro-left.gyro)*w
+            let force = left.acc+(right.acc-left.acc)*w
+            for axis in 0..<3 {
+                values[axis*count+i] = Float(rate[axis])
+                values[(axis+3)*count+i] = Float(force[axis])
+            }
+        }
+        return true
+    }
+}
+
+nonisolated struct ModelEnvironment: Sendable {
+    var policy: @Sendable () -> MLComputeUnits = {
+        switch UserDefaults.standard.string(forKey:"modelBackend") {
+        case "cpu": return .cpuOnly
+        case "auto": return .all
+        default: return .cpuAndNeuralEngine
+        }
+    }
+    var hot: @Sendable () -> Bool = {
+        ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+    }
+    var load: @Sendable (URL, MLModelConfiguration) throws -> MLModel = {
+        try MLModel(contentsOf:$0,configuration:$1)
+    }
+}
+
+// Each runner is owned by a single model queue.
+nonisolated final class VelocityRunner {
+    private let environment: ModelEnvironment
+    private let url: URL?
+    private let shape: [Int]
+    private let outputCount: Int
+    private var model: MLModel?
+    private var tensor: MLMultiArray?
+    private var input = ""
+    private var output = ""
+    private var policy: MLComputeUnits?
+    private var cpuFallback = false
+    private var retryAfter = -Double.infinity
+    private let control = NSLock()
+    private var inBackground = false
+    private var revision: UInt64 = 0
+
+    init(url: URL?, shape: [Int], outputCount: Int, environment: ModelEnvironment) {
+        self.url = url
+        self.shape = shape
+        self.outputCount = outputCount
+        self.environment = environment
+    }
+
+    func switchToBackgroundMode(_ active: Bool) {
+        control.withLock {
+            if inBackground != active { revision &+= 1 }
+            inBackground = active
+        }
+    }
+
+    var ticket: UInt64 { control.withLock { revision } }
+
+    func invalidate() { control.withLock { revision &+= 1 } }
+
+    func reset() {
+        model = nil
+        tensor = nil
+        policy = nil
+        cpuFallback = false
+        retryAfter = -.infinity
+    }
+
+    private func predict(_ values: [Float], units: MLComputeUnits, ticket: UInt64) throws -> MLMultiArray {
+        guard ticket == self.ticket else { throw CancellationError() }
+        if model == nil {
+            let config = MLModelConfiguration()
+            config.computeUnits = units
+            guard let url else { throw CocoaError(.fileNoSuchFile) }
+            let net = try environment.load(url,config)
+            guard ticket == self.ticket else { throw CancellationError() }
+            let description = net.modelDescription
+            guard description.inputDescriptionsByName.count==1, description.outputDescriptionsByName.count==1,
+                  let entry = description.inputDescriptionsByName.first,
+                  let spec = entry.value.multiArrayConstraint,
+                  spec.shape.map({ $0.intValue }) == shape,
+                  spec.dataType == .float32 || spec.dataType == .double,
+                  let result = description.outputDescriptionsByName.keys.first else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            tensor = try MLMultiArray(shape:spec.shape,dataType:spec.dataType)
+            input = entry.key
+            output = result
+            model = net
+        }
+        guard let model, let tensor, tensor.count == values.count else { throw CocoaError(.fileReadCorruptFile) }
+        if tensor.dataType == .float32 && tensor.strides.first?.intValue == values.count && tensor.strides.last?.intValue == 1 {
+            tensor.withUnsafeMutableBytes { bytes,_ in values.withUnsafeBytes { bytes.copyMemory(from:$0) } }
+        } else {
+            for i in values.indices { tensor[i] = NSNumber(value:values[i]) }
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary:[input:tensor])
+        guard control.withLock({ ticket == revision && (!inBackground || units == .cpuOnly) }) else {
+            throw CancellationError()
+        }
+        let prediction = try model.prediction(from:provider)
+        guard ticket == self.ticket else { throw CancellationError() }
+        guard let y = prediction.featureValue(for:output)?.multiArrayValue,y.count==outputCount else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return y
+    }
+
+    func run(_ values: [Float], background: Bool, started: TimeInterval, ticket: UInt64) -> (MLMultiArray?, String) {
+        let state = control.withLock { (revision,inBackground) }
+        guard ticket == state.0 else { return (nil,L("过期窗口")) }
+        let requested: MLComputeUnits = background || state.1 ? .cpuOnly : environment.policy()
+        if requested != policy { reset(); policy = requested }
+        guard !environment.hot() else { return (nil,L("温控暂停")) }
+        guard started>=retryAfter else { return (nil,L("等待重试")) }
+        var units = cpuFallback ? MLComputeUnits.cpuOnly : requested
+        while true {
+            do {
+                let result = try predict(values,units:units,ticket:ticket)
+                let ms = (ProcessInfo.processInfo.systemUptime-started)*1000
+                let name = cpuFallback ? L("CPU 回退") : units == .cpuOnly ? "CPU" : units == .all ? "Auto" : "ANE + CPU"
+                return (result,name+String(format:" · %.2f ms",ms))
+            } catch {
+                guard ticket == self.ticket, !(error is CancellationError) else { return (nil,L("过期窗口")) }
+                model = nil
+                tensor = nil
+                if units == .cpuOnly {
+                    retryAfter = ProcessInfo.processInfo.systemUptime+5
+                    return (nil,L("推理失败 · 惯导接管"))
+                }
+                units = .cpuOnly
+                cpuFallback = true
+            }
+        }
+    }
+}
+
+nonisolated final class RoNINModelWrapper: @unchecked Sendable {
+    static let shared = RoNINModelWrapper()
+    private let queue = DispatchQueue(label:"com.raysec.inference",qos:.userInitiated)
+    private let runner: VelocityRunner
+    private var buffer = [MLBufferData]()
+    private var features = [Float](repeating:0,count:1200)
+
+    init(url: URL? = Bundle.main.url(forResource:"RoNIN_Navigation",withExtension:"mlmodelc"),
+         environment: ModelEnvironment = ModelEnvironment()) {
+        runner = VelocityRunner(url:url,shape:[1,6,200],outputCount:2,environment:environment)
+    }
+
+    func switchToBackgroundMode(_ active: Bool) { runner.switchToBackgroundMode(active) }
+
+    func resetWindow(reloadModel: Bool = false) {
+        runner.invalidate()
+        queue.async {
+            self.buffer.removeAll(keepingCapacity:true)
+            if reloadModel { self.runner.reset() }
+        }
+    }
+
+    func pushData(timestamp: Double, acc: simd_double3, gyro: simd_double3) {
+        queue.async {
+            let sample = MLBufferData(timestamp:timestamp,acc:acc,gyro:gyro)
+            guard sample.valid else { self.buffer.removeAll(keepingCapacity:true); return }
+            if let last = self.buffer.last {
+                guard timestamp>last.timestamp else { return }
+                if timestamp-last.timestamp>0.08 { self.buffer.removeAll(keepingCapacity:true) }
+            }
+            self.buffer.append(sample)
+            if self.buffer.count>320 { self.buffer.removeFirst(64) }
+        }
+    }
+
+    func predictVelocity(currentTime: Double, samples: [MLBufferData]? = nil,
+                         completion: @escaping (simd_double2?,String) -> Void) {
+        let ticket = runner.ticket
+        queue.async {
+            let start = ProcessInfo.processInfo.systemUptime
+            guard self.runner.ticket == ticket else { completion(nil,L("过期窗口")); return }
+            guard MLBufferData.resample(samples ?? self.buffer,end:currentTime,count:200,into:&self.features) else {
+                completion(nil,L("等待连续窗口")); return
+            }
+            let (output,status) = self.runner.run(self.features,background:false,started:start,ticket:ticket)
+            guard let y = output else { completion(nil,status); return }
+            let v = simd_double2(y[0].doubleValue,y[1].doubleValue)
+            guard length(v).isFinite,length(v)<12 else { completion(nil,L("异常速度")); return }
+            completion(v,status)
+        }
+    }
+}
