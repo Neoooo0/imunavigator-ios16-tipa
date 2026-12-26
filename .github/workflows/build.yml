@@ -32,11 +32,11 @@ jobs:
         run: |
           set -euo pipefail
           ROOT="$PWD"
-          PROJ="$(find . -maxdepth 3 -type d -name '*.xcodeproj' | head -n1)"
-          [ -n "$PROJ" ] || { echo "No .xcodeproj found"; exit 1; }
+          PROJ="IMUNavigator.xcodeproj"
+          [ -d "$PROJ" ] || { echo "No $PROJ found"; exit 1; }
           SRC="-project $PROJ"
           SCHEME="$(xcodebuild -list $SRC | awk '/Schemes:/{f=1;next} f{gsub(/^[ \t]+/,"");print;exit}')"
-          [ -n "$SCHEME" ] || SCHEME="$(basename "$PROJ" | sed 's/\.[^.]*$//')"
+          [ -n "$SCHEME" ] || SCHEME="Raysec Metal HUD"
           echo "Scheme: $SCHEME"
 
           ENT="IMUNavigator/IMUNavigator-TS.entitlements"
