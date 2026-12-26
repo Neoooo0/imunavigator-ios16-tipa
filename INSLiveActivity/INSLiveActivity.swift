@@ -10,12 +10,12 @@ struct INSLiveActivityBundle: WidgetBundle {
 struct INSLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for:INSActivityAttributes.self) { context in
-            let data = ActivityPresentation(state:context.state,stale:context.isStale)
+            let data = ActivityPresentation(state:context.state,stale:compatStale(context))
             LiveNavigationCard(data:data)
                 .activityBackgroundTint(Color.rayCard.opacity(0.96))
                 .activitySystemActionForegroundColor(Color.rayAccent)
         } dynamicIsland: { context in
-            let data = ActivityPresentation(state:context.state,stale:context.isStale)
+            let data = ActivityPresentation(state:context.state,stale:compatStale(context))
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { data.badge.padding(.leading,4) }
                 DynamicIslandExpandedRegion(.trailing) { data.timer.padding(.trailing,4) }
@@ -34,4 +34,9 @@ struct INSLiveActivity: Widget {
             }.keylineTint(Color.rayAccent.opacity(0.38))
         }
     }
+}
+
+private func compatStale(_ context: ActivityViewContext<INSActivityAttributes>) -> Bool {
+    if #available(iOS 16.2, *) { return context.isStale }
+    return false
 }

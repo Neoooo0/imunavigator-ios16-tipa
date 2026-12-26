@@ -30,7 +30,7 @@ struct ContentUnavailableView<Actions: View>: View {
     }
 
     static func search(text: String) -> ContentUnavailableView<EmptyView> {
-        ContentUnavailableView("没有结果", systemImage: "magnifyingglass", description: Text(text))
+        ContentUnavailableView<EmptyView>("没有结果", systemImage: "magnifyingglass", description: Text(text))
     }
 
     var body: some View {
