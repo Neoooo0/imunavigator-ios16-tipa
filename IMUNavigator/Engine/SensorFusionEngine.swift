@@ -493,8 +493,10 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
         center.addObserver(self, selector:#selector(resignActive), name:UIApplication.willResignActiveNotification, object:nil)
         center.addObserver(self, selector:#selector(background), name:UIApplication.didEnterBackgroundNotification, object:nil)
         center.addObserver(self, selector:#selector(resume), name:UIApplication.didBecomeActiveNotification, object:nil)
-        for orphan in Activity<INSActivityAttributes>.activities {
-            Task { await orphan.end(nil,dismissalPolicy:.immediate) }
+        if #available(iOS 16.2, *) {
+            for orphan in Activity<INSActivityAttributes>.activities {
+                Task { await orphan.end(nil,dismissalPolicy:.immediate) }
+            }
         }
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--verify-handoff") { startLifecycleProbe() }
@@ -1674,6 +1676,7 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
     }
 
     private func startLiveActivity() {
+        guard #available(iOS 16.2, *) else { return }
         guard liveActivity == nil, ActivityAuthorizationInfo().areActivitiesEnabled,
               UserDefaults.standard.object(forKey:"liveNavigationEnabled") as? Bool ?? true else { return }
         cadence = ActivityCadence()
@@ -1684,6 +1687,7 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
     }
 
     private func updateLiveActivity(force: Bool = true) {
+        guard #available(iOS 16.2, *) else { return }
         guard let activity = liveActivity else { return }
         let state = activitySnapshot()
         guard cadence.accept(state,at:ProcessInfo.processInfo.systemUptime,force:force) else { return }
@@ -1696,6 +1700,7 @@ class SensorFusionEngine: NSObject, ObservableObject, ARSessionDelegate, CLLocat
     }
 
     private func stopLiveActivity() {
+        guard #available(iOS 16.2, *) else { return }
         activityUpdate?.cancel()
         guard let activity = liveActivity else { return }
         liveActivity = nil

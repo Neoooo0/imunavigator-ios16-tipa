@@ -12,17 +12,16 @@ struct MainView: View {
 
     var body: some View {
         TabView(selection:$selection) {
-            Tab("导航",systemImage:"location.fill",value:0) {
-                DashboardView(isVisible:selection == 0)
-            }
-            Tab("历史",systemImage:"clock",value:1) {
-                HistoryView(onNavigate:{ selection = 0 })
-            }
-            Tab("设置",systemImage:"gearshape",value:2) {
-                SettingsView()
-            }
+            DashboardView(isVisible:selection == 0)
+                .tabItem { Label("导航",systemImage:"location.fill") }
+                .tag(0)
+            HistoryView(onNavigate:{ selection = 0 })
+                .tabItem { Label("历史",systemImage:"clock") }
+                .tag(1)
+            SettingsView()
+                .tabItem { Label("设置",systemImage:"gearshape") }
+                .tag(2)
         }
-        .tabBarMinimizeBehavior(.never)
         .symbolRenderingMode(.monochrome)
         .tint(Color.rayAccent)
     }

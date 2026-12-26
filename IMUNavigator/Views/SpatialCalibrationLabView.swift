@@ -116,9 +116,9 @@ private struct SpatialPreview: View {
                 pan.width += value.translation.width
                 pan.height += value.translation.height
             }
-        let scale = MagnifyGesture()
-            .updating($pinch) { value,current,_ in current = value.magnification }
-            .onEnded { value in zoom = clamp(zoom*value.magnification) }
+        let scale = MagnificationGesture()
+            .updating($pinch) { value,current,_ in current = value }
+            .onEnded { value in zoom = clamp(zoom*value) }
         return move.simultaneously(with:scale)
     }
 }

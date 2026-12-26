@@ -466,7 +466,9 @@ struct Navigation {
         }
         var delta = (old+velocity)*(0.5*dt)
         if usedVisual {
-            delta += (visualPosition-position-delta)*(1-exp(-dt*min(9,0.2/visualNoise)))
+            let visualGain = 1 - exp(-dt * min(9, 0.2 / visualNoise))
+            let visualResidual = visualPosition - position - delta
+            delta += visualResidual * visualGain
         } else if hasStep, let steps {
             delta.x = usedLearned ? velocity.x*dt : steps.x
             delta.y = usedLearned ? velocity.y*dt : steps.y

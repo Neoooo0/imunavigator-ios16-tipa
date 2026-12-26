@@ -153,7 +153,7 @@ private struct ArchiveList: View, Equatable {
             }.listRowBackground(Color.rayCard)
             legacyReturn.listRowBackground(Color.rayCard)
             if matching.isEmpty {
-                ContentUnavailableView.search(text:query)
+                ContentUnavailableView<EmptyView>.search(text:query)
             } else {
                 Section {
                     ForEach(matching) { file in

@@ -250,7 +250,7 @@ private struct SettingsFormContent: View, Equatable {
                     }
                 }.listRowBackground(Color.rayCard)
             }
-            .listStyle(.insetGrouped).listSectionSpacing(18)
+            .listStyle(.insetGrouped)
             .environment(\.defaultMinListRowHeight,52)
             .inspectorStyle()
             .navigationTitle("设置")

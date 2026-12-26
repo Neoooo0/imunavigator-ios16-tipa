@@ -117,7 +117,13 @@ struct TrajectoryCanvas: View {
     private static let palette = (0..<24).map { i -> Color in
         let fraction = Double(i)*3/23
         let base = min(2,Int(fraction))
-        return colors[base].mix(with:colors[base+1],by:fraction-Double(base))
+        let t = fraction - Double(base)
+        let a = UIColor(colors[base]), b = UIColor(colors[base+1])
+        var r: CGFloat = 0, g: CGFloat = 0, bl: CGFloat = 0, al: CGFloat = 0
+        a.getRed(&r,green:&g,blue:&bl,alpha:&al)
+        var r2: CGFloat = 0, g2: CGFloat = 0, bl2: CGFloat = 0, al2: CGFloat = 0
+        b.getRed(&r2,green:&g2,blue:&bl2,alpha:&al2)
+        return Color(red:Double(r+(r2-r)*CGFloat(t)),green:Double(g+(g2-g)*CGFloat(t)),blue:Double(bl+(bl2-bl)*CGFloat(t)),opacity:Double(al+(al2-al)*CGFloat(t)))
     }
     private var bearing: Double { heading ?? points.last?.heading ?? 0 }
     private var interacting: Bool { pan != .zero || magnification != 1 || rotation != .zero }
@@ -181,20 +187,20 @@ struct TrajectoryCanvas: View {
                 t.pan += XY(value.translation.width,value.translation.height)
                 manual = t
             }
-        let pinch = MagnifyGesture()
-            .updating($magnification) { value,zoom,_ in zoom = value.magnification }
+        let pinch = MagnificationGesture()
+            .updating($magnification) { value,zoom,_ in zoom = value }
             .onChanged { _ in if manual == nil { manual = fit } }
             .onEnded { value in
                 var t = manual ?? fit
-                t.scale = min(12000,max(0.00001,t.scale*value.magnification))
+                t.scale = min(12000,max(0.00001,t.scale*value))
                 manual = t
             }
-        let turn = RotateGesture()
-            .updating($rotation) { value,angle,_ in angle = value.rotation }
+        let turn = RotationGesture()
+            .updating($rotation) { value,angle,_ in angle = value }
             .onChanged { _ in if manual == nil { manual = fit } }
             .onEnded { value in
                 var t = manual ?? fit
-                t.angle += value.rotation.radians
+                t.angle += value.radians
                 manual = t
             }
         return move.simultaneously(with:pinch).simultaneously(with:turn)
